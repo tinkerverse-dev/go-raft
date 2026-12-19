@@ -23,12 +23,15 @@ type Node struct {
 	snapshotData []byte
 	commitIndex  int
 	lastApplied  int
+	pendingSnap  *ApplyMsg
 	nextIndex    map[string]int
 	matchIndex   map[string]int
 
 	electionDeadline time.Time
 	rng              *rand.Rand
+	applyNotify      chan struct{}
 	stopCh           chan struct{}
+	started          bool
 	stopped          bool
 	wg               sync.WaitGroup
 }
@@ -36,18 +39,19 @@ type Node struct {
 // NewNode creates a Raft node and restores any previously saved PersistentState.
 func NewNode(id string, peers []string, storage Storage, transport Transport, applyCh chan<- ApplyMsg, seed int64) (*Node, error) {
 	n := &Node{
-		id:         id,
-		peers:      append([]string(nil), peers...),
-		storage:    storage,
-		transport:  transport,
-		applyCh:    applyCh,
-		role:       Follower,
-		baseIndex:  0,
-		log:        []LogEntry{{Index: 0, Term: 0}},
-		nextIndex:  make(map[string]int),
-		matchIndex: make(map[string]int),
-		rng:        rand.New(rand.NewSource(seed)),
-		stopCh:     make(chan struct{}),
+		id:          id,
+		peers:       append([]string(nil), peers...),
+		storage:     storage,
+		transport:   transport,
+		applyCh:     applyCh,
+		role:        Follower,
+		baseIndex:   0,
+		log:         []LogEntry{{Index: 0, Term: 0}},
+		nextIndex:   make(map[string]int),
+		matchIndex:  make(map[string]int),
+		rng:         rand.New(rand.NewSource(seed)),
+		applyNotify: make(chan struct{}, 1),
+		stopCh:      make(chan struct{}),
 	}
 
 	if storage != nil {
@@ -68,16 +72,18 @@ func NewNode(id string, peers []string, storage Storage, transport Transport, ap
 	return n, nil
 }
 
-// Start launches the node's election and heartbeat background loop.
+// Start launches the node's election, heartbeat, and monotonic apply background loops.
 func (n *Node) Start() {
 	n.mu.Lock()
-	if n.stopped {
+	if n.stopped || n.started {
 		n.mu.Unlock()
 		return
 	}
-	n.wg.Add(1)
+	n.started = true
+	n.wg.Add(2)
 	n.mu.Unlock()
 	go n.runLoop()
+	go n.applierLoop()
 }
 
 // Stop halts background goroutines cleanly.
@@ -102,6 +108,80 @@ func (n *Node) spawnLocked(fn func()) {
 		defer n.wg.Done()
 		fn()
 	}()
+}
+
+func (n *Node) triggerApplyLocked() bool {
+	if n.applyCh == nil {
+		return false
+	}
+	if n.started {
+		select {
+		case n.applyNotify <- struct{}{}:
+		default:
+		}
+		return false
+	}
+	return true
+}
+
+func (n *Node) applierLoop() {
+	defer n.wg.Done()
+	for {
+		n.deliverPending()
+		select {
+		case <-n.stopCh:
+			return
+		case <-n.applyNotify:
+		}
+	}
+}
+
+func (n *Node) deliverPending() {
+	if n.applyCh == nil {
+		return
+	}
+	n.applyMu.Lock()
+	defer n.applyMu.Unlock()
+	for {
+		n.mu.Lock()
+		if n.stopped {
+			n.mu.Unlock()
+			return
+		}
+		var msg ApplyMsg
+		var hasMsg bool
+		if n.pendingSnap != nil && n.pendingSnap.SnapshotIndex > n.lastApplied {
+			msg = *n.pendingSnap
+			n.pendingSnap = nil
+			n.lastApplied = msg.SnapshotIndex
+			hasMsg = true
+		} else if n.lastApplied < n.commitIndex {
+			if n.lastApplied < n.baseIndex {
+				n.lastApplied = n.baseIndex
+			}
+			nextIdx := n.lastApplied + 1
+			offset := nextIdx - n.baseIndex
+			if offset > 0 && offset < len(n.log) {
+				entry := n.log[offset]
+				n.lastApplied = nextIdx
+				msg = ApplyMsg{
+					CommandValid: true,
+					Command:      entry.Command,
+					CommandIndex: entry.Index,
+				}
+				hasMsg = true
+			}
+		}
+		n.mu.Unlock()
+		if !hasMsg {
+			return
+		}
+		select {
+		case n.applyCh <- msg:
+		case <-n.stopCh:
+			return
+		}
+	}
 }
 
 func (n *Node) resetElectionTimerLocked() {
@@ -186,26 +266,26 @@ func (n *Node) StartCommand(command string) (int, int, bool) {
 	entry := LogEntry{Index: idx, Term: term, Command: command}
 	n.log = append(n.log, entry)
 	n.persistLocked()
-	var toApply []ApplyMsg
+	syncDeliver := false
 	if len(n.peers) == 0 {
 		n.commitIndex = idx
-		toApply = n.drainAppliesLocked()
+		syncDeliver = n.triggerApplyLocked()
 	} else {
 		n.spawnLocked(func() { n.broadcastAppendEntries(term) })
 	}
 	n.mu.Unlock()
 
-	if len(toApply) > 0 {
-		n.deliverApplies(toApply)
+	if syncDeliver {
+		n.deliverPending()
 	}
 	return idx, term, true
 }
 
-// Snapshot compacts all committed entries up through index and retains a snapshot blob.
+// Snapshot compacts committed entries up through index and retains a snapshot blob.
 func (n *Node) Snapshot(index int, data []byte) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if index <= n.baseIndex || index > n.lastLogIndexLocked() {
+	if index <= n.baseIndex || index > n.commitIndex || index > n.lastLogIndexLocked() {
 		return
 	}
 	offset := index - n.baseIndex
@@ -214,9 +294,6 @@ func (n *Node) Snapshot(index int, data []byte) {
 	n.baseIndex = index
 	n.log = tail
 	n.snapshotData = append([]byte(nil), data...)
-	if n.commitIndex < index {
-		n.commitIndex = index
-	}
 	if n.lastApplied < index {
 		n.lastApplied = index
 	}
@@ -368,17 +445,17 @@ func (n *Node) syncPeer(peer string, term int) {
 			return
 		}
 		n.mu.Lock()
-		var toApply []ApplyMsg
+		syncDeliver := false
 		if reply.Term > n.currentTerm {
 			n.becomeFollowerLocked(reply.Term)
 		} else if n.role == Leader && n.currentTerm == term && snapArgs.LastIncludedIndex > n.matchIndex[peer] {
 			n.matchIndex[peer] = snapArgs.LastIncludedIndex
 			n.nextIndex[peer] = snapArgs.LastIncludedIndex + 1
-			toApply = n.advanceCommitLocked()
+			syncDeliver = n.advanceCommitLocked()
 		}
 		n.mu.Unlock()
-		if len(toApply) > 0 {
-			n.deliverApplies(toApply)
+		if syncDeliver {
+			n.deliverPending()
 		}
 		return
 	}
@@ -407,7 +484,7 @@ func (n *Node) syncPeer(peer string, term int) {
 	}
 
 	n.mu.Lock()
-	var toApply []ApplyMsg
+	syncDeliver := false
 	if reply.Term > n.currentTerm {
 		n.becomeFollowerLocked(reply.Term)
 		n.mu.Unlock()
@@ -423,11 +500,11 @@ func (n *Node) syncPeer(peer string, term int) {
 		if matched > n.matchIndex[peer] {
 			n.matchIndex[peer] = matched
 			n.nextIndex[peer] = matched + 1
-			toApply = n.advanceCommitLocked()
+			syncDeliver = n.advanceCommitLocked()
 		}
 		n.mu.Unlock()
-		if len(toApply) > 0 {
-			n.deliverApplies(toApply)
+		if syncDeliver {
+			n.deliverPending()
 		}
 		return
 	}
@@ -457,9 +534,10 @@ func (n *Node) syncPeer(peer string, term int) {
 	n.mu.Unlock()
 }
 
-func (n *Node) advanceCommitLocked() []ApplyMsg {
+func (n *Node) advanceCommitLocked() bool {
 	last := n.lastLogIndexLocked()
 	total := len(n.peers) + 1
+	advanced := false
 	for idx := n.commitIndex + 1; idx <= last; idx++ {
 		if n.termAtLocked(idx) != n.currentTerm {
 			continue
@@ -472,46 +550,13 @@ func (n *Node) advanceCommitLocked() []ApplyMsg {
 		}
 		if count*2 > total {
 			n.commitIndex = idx
+			advanced = true
 		}
 	}
-	return n.drainAppliesLocked()
-}
-
-func (n *Node) drainAppliesLocked() []ApplyMsg {
-	if n.applyCh == nil {
-		return nil
+	if advanced {
+		return n.triggerApplyLocked()
 	}
-	var out []ApplyMsg
-	for n.lastApplied < n.commitIndex {
-		nextIdx := n.lastApplied + 1
-		offset := nextIdx - n.baseIndex
-		if offset <= 0 || offset >= len(n.log) {
-			break
-		}
-		entry := n.log[offset]
-		n.lastApplied = nextIdx
-		out = append(out, ApplyMsg{
-			CommandValid: true,
-			Command:      entry.Command,
-			CommandIndex: entry.Index,
-		})
-	}
-	return out
-}
-
-func (n *Node) deliverApplies(msgs []ApplyMsg) {
-	if n.applyCh == nil || len(msgs) == 0 {
-		return
-	}
-	n.applyMu.Lock()
-	defer n.applyMu.Unlock()
-	for _, msg := range msgs {
-		select {
-		case n.applyCh <- msg:
-		case <-n.stopCh:
-			return
-		}
-	}
+	return false
 }
 
 // HandleRequestVote evaluates candidate freshness and persists any vote decision.
@@ -582,6 +627,9 @@ func (n *Node) HandleAppendEntries(args AppendEntriesArgs) AppendEntriesReply {
 	for i, entry := range args.Entries {
 		idx := entry.Index
 		offset := idx - n.baseIndex
+		if offset <= 0 {
+			continue
+		}
 		if offset < len(n.log) {
 			if n.log[offset].Term != entry.Term {
 				n.log = append([]LogEntry(nil), n.log[:offset]...)
@@ -599,21 +647,27 @@ func (n *Node) HandleAppendEntries(args AppendEntriesArgs) AppendEntriesReply {
 		n.persistLocked()
 	}
 
-	var toApply []ApplyMsg
+	syncDeliver := false
 	if args.LeaderCommit > n.commitIndex {
+		// Raft Figure 2 Receiver Rule 5: min(leaderCommit, index of last new entry)
+		lastNew := args.PrevLogIndex + len(args.Entries)
 		newest := n.lastLogIndexLocked()
-		if args.LeaderCommit < newest {
-			n.commitIndex = args.LeaderCommit
-		} else {
-			n.commitIndex = newest
+		if lastNew < newest {
+			newest = lastNew
 		}
-		toApply = n.drainAppliesLocked()
+		if args.LeaderCommit < newest {
+			newest = args.LeaderCommit
+		}
+		if newest > n.commitIndex {
+			n.commitIndex = newest
+			syncDeliver = n.triggerApplyLocked()
+		}
 	}
 	reply.Success = true
 	n.mu.Unlock()
 
-	if len(toApply) > 0 {
-		n.deliverApplies(toApply)
+	if syncDeliver {
+		n.deliverPending()
 	}
 	return reply
 }
@@ -652,18 +706,26 @@ func (n *Node) HandleInstallSnapshot(args InstallSnapshotArgs) InstallSnapshotRe
 	if n.commitIndex < args.LastIncludedIndex {
 		n.commitIndex = args.LastIncludedIndex
 	}
-	if n.lastApplied < args.LastIncludedIndex {
-		n.lastApplied = args.LastIncludedIndex
-	}
 	n.persistLocked()
-	snapMsg := ApplyMsg{
-		SnapshotValid: true,
-		Snapshot:      append([]byte(nil), args.Data...),
-		SnapshotIndex: args.LastIncludedIndex,
-		SnapshotTerm:  args.LastIncludedTerm,
+
+	syncDeliver := false
+	if n.applyCh == nil {
+		if n.lastApplied < args.LastIncludedIndex {
+			n.lastApplied = args.LastIncludedIndex
+		}
+	} else {
+		n.pendingSnap = &ApplyMsg{
+			SnapshotValid: true,
+			Snapshot:      append([]byte(nil), args.Data...),
+			SnapshotIndex: args.LastIncludedIndex,
+			SnapshotTerm:  args.LastIncludedTerm,
+		}
+		syncDeliver = n.triggerApplyLocked()
 	}
 	n.mu.Unlock()
 
-	n.deliverApplies([]ApplyMsg{snapMsg})
+	if syncDeliver {
+		n.deliverPending()
+	}
 	return reply
 }

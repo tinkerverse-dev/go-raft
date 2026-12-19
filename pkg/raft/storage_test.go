@@ -64,6 +64,13 @@ func TestMemoryAndFileStorageRoundTripAndCorruption(t *testing.T) {
 	if _, err := fs.Load(); err == nil {
 		t.Fatal("expected error loading state with empty log")
 	}
+	// Non-contiguous log indices must be rejected
+	if err := os.WriteFile(path, []byte(`{"current_term":1,"base_index":0,"log":[{"index":0,"term":0},{"index":3,"term":1}]}`), 0o644); err != nil {
+		t.Fatalf("write non-contiguous log: %v", err)
+	}
+	if _, err := fs.Load(); err == nil {
+		t.Fatal("expected error loading state with non-contiguous log indices")
+	}
 
 	// Concurrent FileStorage saves/loads under -race
 	fsConc := raft.NewFileStorage(filepath.Join(t.TempDir(), "conc.json"))

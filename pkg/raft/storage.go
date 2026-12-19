@@ -30,6 +30,11 @@ func validateState(st PersistentState) error {
 	if st.Log[0].Index != st.BaseIndex {
 		return fmt.Errorf("corrupt raft state: sentinel index %d != base index %d", st.Log[0].Index, st.BaseIndex)
 	}
+	for i, e := range st.Log {
+		if e.Index != st.BaseIndex+i {
+			return fmt.Errorf("corrupt raft state: log[%d] index %d != expected %d", i, e.Index, st.BaseIndex+i)
+		}
+	}
 	return nil
 }
 
