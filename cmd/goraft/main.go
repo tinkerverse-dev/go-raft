@@ -2,12 +2,14 @@ package main
 
 import (
 	"fmt"
+	"io"
+	"os"
 	"time"
 
 	"github.com/tinkerverse-dev/go-raft/pkg/raft"
 )
 
-func main() {
+func run(stdout, stderr io.Writer) int {
 	net := raft.NewMemoryNetwork()
 	ids := []string{"n1", "n2", "n3"}
 	nodes := make(map[string]*raft.Node)
@@ -24,7 +26,8 @@ func main() {
 		applies[id] = ch
 		n, err := raft.NewNode(id, peers, raft.NewMemoryStorage(), raft.NodeTransport{SelfID: id, Network: net}, ch, int64(100+i))
 		if err != nil {
-			panic(err)
+			fmt.Fprintf(stderr, "init node %s failed: %v\n", id, err)
+			return 1
 		}
 		net.Register(id, n)
 		nodes[id] = n
@@ -38,15 +41,26 @@ func main() {
 		}
 	}()
 
-	time.Sleep(600 * time.Millisecond)
-	for _, id := range ids {
-		term, isLeader := nodes[id].State()
-		if isLeader {
-			idx, _, _ := nodes[id].StartCommand("set x=42")
-			time.Sleep(250 * time.Millisecond)
-			fmt.Printf("Leader=%s term=%d committed_idx=%d\n", id, term, idx)
-			return
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		for _, id := range ids {
+			term, isLeader := nodes[id].State()
+			if isLeader {
+				idx, _, _ := nodes[id].StartCommand("set x=42")
+				waitCommit := time.Now().Add(1 * time.Second)
+				for time.Now().Before(waitCommit) && nodes[id].CommitIndex() < idx {
+					time.Sleep(20 * time.Millisecond)
+				}
+				fmt.Fprintf(stdout, "Leader=%s term=%d committed_idx=%d rpcs=%d\n", id, term, nodes[id].CommitIndex(), net.RPCCount())
+				return 0
+			}
 		}
+		time.Sleep(25 * time.Millisecond)
 	}
-	fmt.Println("No leader elected within timeout")
+	fmt.Fprintln(stderr, "No leader elected within timeout")
+	return 1
+}
+
+func main() {
+	os.Exit(run(os.Stdout, os.Stderr))
 }

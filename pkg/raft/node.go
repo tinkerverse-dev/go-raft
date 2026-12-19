@@ -9,6 +9,7 @@ import (
 // Node implements a single Raft peer with compaction, persistence, and fast backtracking.
 type Node struct {
 	mu           sync.Mutex
+	applyMu      sync.Mutex
 	id           string
 	peers        []string
 	storage      Storage
@@ -69,7 +70,13 @@ func NewNode(id string, peers []string, storage Storage, transport Transport, ap
 
 // Start launches the node's election and heartbeat background loop.
 func (n *Node) Start() {
+	n.mu.Lock()
+	if n.stopped {
+		n.mu.Unlock()
+		return
+	}
 	n.wg.Add(1)
+	n.mu.Unlock()
 	go n.runLoop()
 }
 
@@ -84,6 +91,17 @@ func (n *Node) Stop() {
 	close(n.stopCh)
 	n.mu.Unlock()
 	n.wg.Wait()
+}
+
+func (n *Node) spawnLocked(fn func()) {
+	if n.stopped {
+		return
+	}
+	n.wg.Add(1)
+	go func() {
+		defer n.wg.Done()
+		fn()
+	}()
 }
 
 func (n *Node) resetElectionTimerLocked() {
@@ -141,19 +159,46 @@ func (n *Node) State() (int, bool) {
 	return n.currentTerm, n.role == Leader
 }
 
+// CommitIndex returns the node's highest committed log index.
+func (n *Node) CommitIndex() int {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.commitIndex
+}
+
+// LogLength returns the number of entries currently held in memory (including sentinel).
+func (n *Node) LogLength() int {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return len(n.log)
+}
+
 // StartCommand proposes a new log command on the leader, returning (index, term, isLeader).
 func (n *Node) StartCommand(command string) (int, int, bool) {
 	n.mu.Lock()
-	defer n.mu.Unlock()
 	if n.role != Leader || n.stopped {
-		return -1, n.currentTerm, false
+		term := n.currentTerm
+		n.mu.Unlock()
+		return -1, term, false
 	}
 	idx := n.lastLogIndexLocked() + 1
-	entry := LogEntry{Index: idx, Term: n.currentTerm, Command: command}
+	term := n.currentTerm
+	entry := LogEntry{Index: idx, Term: term, Command: command}
 	n.log = append(n.log, entry)
 	n.persistLocked()
-	go n.broadcastAppendEntries(n.currentTerm)
-	return idx, n.currentTerm, true
+	var toApply []ApplyMsg
+	if len(n.peers) == 0 {
+		n.commitIndex = idx
+		toApply = n.drainAppliesLocked()
+	} else {
+		n.spawnLocked(func() { n.broadcastAppendEntries(term) })
+	}
+	n.mu.Unlock()
+
+	if len(toApply) > 0 {
+		n.deliverApplies(toApply)
+	}
+	return idx, term, true
 }
 
 // Snapshot compacts all committed entries up through index and retains a snapshot blob.
@@ -223,13 +268,11 @@ func (n *Node) startElection() {
 	lastIdx := n.lastLogIndexLocked()
 	lastTerm := n.lastLogTermLocked()
 	peers := append([]string(nil), n.peers...)
-	n.mu.Unlock()
 
 	total := len(peers) + 1
 	needed := total/2 + 1
-	var voteMu sync.Mutex
-	votes := 1
-	if votes >= needed {
+	if 1 >= needed {
+		n.mu.Unlock()
 		n.winElection(term)
 		return
 	}
@@ -241,8 +284,11 @@ func (n *Node) startElection() {
 		LastLogTerm:  lastTerm,
 	}
 
+	var voteMu sync.Mutex
+	votes := 1
 	for _, peer := range peers {
-		go func(target string) {
+		target := peer
+		n.spawnLocked(func() {
 			reply, err := n.transport.SendRequestVote(target, args)
 			if err != nil {
 				return
@@ -253,7 +299,7 @@ func (n *Node) startElection() {
 				n.mu.Unlock()
 				return
 			}
-			stillCandidate := n.role == Candidate && n.currentTerm == term
+			stillCandidate := n.role == Candidate && n.currentTerm == term && !n.stopped
 			n.mu.Unlock()
 
 			if !stillCandidate || !reply.VoteGranted {
@@ -266,8 +312,9 @@ func (n *Node) startElection() {
 			if won {
 				n.winElection(term)
 			}
-		}(peer)
+		})
 	}
+	n.mu.Unlock()
 }
 
 func (n *Node) winElection(term int) {
@@ -292,12 +339,11 @@ func (n *Node) broadcastAppendEntries(term int) {
 		n.mu.Unlock()
 		return
 	}
-	peers := append([]string(nil), n.peers...)
-	n.mu.Unlock()
-
-	for _, peer := range peers {
-		go n.syncPeer(peer, term)
+	for _, peer := range n.peers {
+		target := peer
+		n.spawnLocked(func() { n.syncPeer(target, term) })
 	}
+	n.mu.Unlock()
 }
 
 func (n *Node) syncPeer(peer string, term int) {
@@ -322,22 +368,28 @@ func (n *Node) syncPeer(peer string, term int) {
 			return
 		}
 		n.mu.Lock()
-		defer n.mu.Unlock()
+		var toApply []ApplyMsg
 		if reply.Term > n.currentTerm {
 			n.becomeFollowerLocked(reply.Term)
-			return
-		}
-		if n.role == Leader && n.currentTerm == term && snapArgs.LastIncludedIndex > n.matchIndex[peer] {
+		} else if n.role == Leader && n.currentTerm == term && snapArgs.LastIncludedIndex > n.matchIndex[peer] {
 			n.matchIndex[peer] = snapArgs.LastIncludedIndex
 			n.nextIndex[peer] = snapArgs.LastIncludedIndex + 1
-			n.advanceCommitLocked()
+			toApply = n.advanceCommitLocked()
+		}
+		n.mu.Unlock()
+		if len(toApply) > 0 {
+			n.deliverApplies(toApply)
 		}
 		return
 	}
 
+	entriesOffset := nextIdx - n.baseIndex
+	if entriesOffset > len(n.log) {
+		entriesOffset = len(n.log)
+		nextIdx = n.baseIndex + entriesOffset
+	}
 	prevIdx := nextIdx - 1
 	prevTerm := n.termAtLocked(prevIdx)
-	entriesOffset := nextIdx - n.baseIndex
 	entries := append([]LogEntry(nil), n.log[entriesOffset:]...)
 	args := AppendEntriesArgs{
 		Term:         n.currentTerm,
@@ -355,12 +407,14 @@ func (n *Node) syncPeer(peer string, term int) {
 	}
 
 	n.mu.Lock()
-	defer n.mu.Unlock()
+	var toApply []ApplyMsg
 	if reply.Term > n.currentTerm {
 		n.becomeFollowerLocked(reply.Term)
+		n.mu.Unlock()
 		return
 	}
 	if n.role != Leader || n.currentTerm != term {
+		n.mu.Unlock()
 		return
 	}
 
@@ -369,7 +423,11 @@ func (n *Node) syncPeer(peer string, term int) {
 		if matched > n.matchIndex[peer] {
 			n.matchIndex[peer] = matched
 			n.nextIndex[peer] = matched + 1
-			n.advanceCommitLocked()
+			toApply = n.advanceCommitLocked()
+		}
+		n.mu.Unlock()
+		if len(toApply) > 0 {
+			n.deliverApplies(toApply)
 		}
 		return
 	}
@@ -393,9 +451,13 @@ func (n *Node) syncPeer(peer string, term int) {
 	} else if n.nextIndex[peer] > 1 {
 		n.nextIndex[peer]--
 	}
+	if n.nextIndex[peer] < 1 {
+		n.nextIndex[peer] = 1
+	}
+	n.mu.Unlock()
 }
 
-func (n *Node) advanceCommitLocked() {
+func (n *Node) advanceCommitLocked() []ApplyMsg {
 	last := n.lastLogIndexLocked()
 	total := len(n.peers) + 1
 	for idx := n.commitIndex + 1; idx <= last; idx++ {
@@ -412,13 +474,14 @@ func (n *Node) advanceCommitLocked() {
 			n.commitIndex = idx
 		}
 	}
-	n.flushAppliesLocked()
+	return n.drainAppliesLocked()
 }
 
-func (n *Node) flushAppliesLocked() {
+func (n *Node) drainAppliesLocked() []ApplyMsg {
 	if n.applyCh == nil {
-		return
+		return nil
 	}
+	var out []ApplyMsg
 	for n.lastApplied < n.commitIndex {
 		nextIdx := n.lastApplied + 1
 		offset := nextIdx - n.baseIndex
@@ -427,10 +490,26 @@ func (n *Node) flushAppliesLocked() {
 		}
 		entry := n.log[offset]
 		n.lastApplied = nextIdx
-		n.applyCh <- ApplyMsg{
+		out = append(out, ApplyMsg{
 			CommandValid: true,
 			Command:      entry.Command,
 			CommandIndex: entry.Index,
+		})
+	}
+	return out
+}
+
+func (n *Node) deliverApplies(msgs []ApplyMsg) {
+	if n.applyCh == nil || len(msgs) == 0 {
+		return
+	}
+	n.applyMu.Lock()
+	defer n.applyMu.Unlock()
+	for _, msg := range msgs {
+		select {
+		case n.applyCh <- msg:
+		case <-n.stopCh:
+			return
 		}
 	}
 }
@@ -462,13 +541,12 @@ func (n *Node) HandleRequestVote(args RequestVoteArgs) RequestVoteReply {
 // HandleAppendEntries checks prevLog consistency, computes fast conflict hints, and appends entries.
 func (n *Node) HandleAppendEntries(args AppendEntriesArgs) AppendEntriesReply {
 	n.mu.Lock()
-	defer n.mu.Unlock()
-
 	if args.Term > n.currentTerm {
 		n.becomeFollowerLocked(args.Term)
 	}
 	reply := AppendEntriesReply{Term: n.currentTerm}
 	if args.Term < n.currentTerm {
+		n.mu.Unlock()
 		return reply
 	}
 	if n.role == Candidate {
@@ -479,10 +557,12 @@ func (n *Node) HandleAppendEntries(args AppendEntriesArgs) AppendEntriesReply {
 	lastIdx := n.lastLogIndexLocked()
 	if args.PrevLogIndex > lastIdx {
 		reply.ConflictIndex = lastIdx + 1
+		n.mu.Unlock()
 		return reply
 	}
 	if args.PrevLogIndex < n.baseIndex {
 		reply.ConflictIndex = n.baseIndex + 1
+		n.mu.Unlock()
 		return reply
 	}
 
@@ -494,6 +574,7 @@ func (n *Node) HandleAppendEntries(args AppendEntriesArgs) AppendEntriesReply {
 			first--
 		}
 		reply.ConflictIndex = first
+		n.mu.Unlock()
 		return reply
 	}
 
@@ -518,6 +599,7 @@ func (n *Node) HandleAppendEntries(args AppendEntriesArgs) AppendEntriesReply {
 		n.persistLocked()
 	}
 
+	var toApply []ApplyMsg
 	if args.LeaderCommit > n.commitIndex {
 		newest := n.lastLogIndexLocked()
 		if args.LeaderCommit < newest {
@@ -525,25 +607,34 @@ func (n *Node) HandleAppendEntries(args AppendEntriesArgs) AppendEntriesReply {
 		} else {
 			n.commitIndex = newest
 		}
-		n.flushAppliesLocked()
+		toApply = n.drainAppliesLocked()
 	}
 	reply.Success = true
+	n.mu.Unlock()
+
+	if len(toApply) > 0 {
+		n.deliverApplies(toApply)
+	}
 	return reply
 }
 
 // HandleInstallSnapshot installs a leader snapshot covering entries past local compaction.
 func (n *Node) HandleInstallSnapshot(args InstallSnapshotArgs) InstallSnapshotReply {
 	n.mu.Lock()
-	defer n.mu.Unlock()
 	if args.Term > n.currentTerm {
 		n.becomeFollowerLocked(args.Term)
 	}
 	reply := InstallSnapshotReply{Term: n.currentTerm}
 	if args.Term < n.currentTerm {
+		n.mu.Unlock()
 		return reply
+	}
+	if n.role == Candidate {
+		n.role = Follower
 	}
 	n.resetElectionTimerLocked()
 	if args.LastIncludedIndex <= n.baseIndex {
+		n.mu.Unlock()
 		return reply
 	}
 
@@ -565,13 +656,14 @@ func (n *Node) HandleInstallSnapshot(args InstallSnapshotArgs) InstallSnapshotRe
 		n.lastApplied = args.LastIncludedIndex
 	}
 	n.persistLocked()
-	if n.applyCh != nil {
-		n.applyCh <- ApplyMsg{
-			SnapshotValid: true,
-			Snapshot:      append([]byte(nil), args.Data...),
-			SnapshotIndex: args.LastIncludedIndex,
-			SnapshotTerm:  args.LastIncludedTerm,
-		}
+	snapMsg := ApplyMsg{
+		SnapshotValid: true,
+		Snapshot:      append([]byte(nil), args.Data...),
+		SnapshotIndex: args.LastIncludedIndex,
+		SnapshotTerm:  args.LastIncludedTerm,
 	}
+	n.mu.Unlock()
+
+	n.deliverApplies([]ApplyMsg{snapMsg})
 	return reply
 }

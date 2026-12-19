@@ -3,6 +3,7 @@ package raft
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"sync"
 )
@@ -15,6 +16,22 @@ type Storage interface {
 
 // ErrNoSavedState indicates storage has not been initialized yet.
 var ErrNoSavedState = errors.New("no saved raft state")
+
+func validateState(st PersistentState) error {
+	if st.CurrentTerm < 0 {
+		return fmt.Errorf("corrupt raft state: negative term %d", st.CurrentTerm)
+	}
+	if st.BaseIndex < 0 {
+		return fmt.Errorf("corrupt raft state: negative base index %d", st.BaseIndex)
+	}
+	if len(st.Log) == 0 {
+		return errors.New("corrupt raft state: empty log without sentinel")
+	}
+	if st.Log[0].Index != st.BaseIndex {
+		return fmt.Errorf("corrupt raft state: sentinel index %d != base index %d", st.Log[0].Index, st.BaseIndex)
+	}
+	return nil
+}
 
 // MemoryStorage stores serialized state in memory for cluster simulations.
 type MemoryStorage struct {
@@ -46,6 +63,9 @@ func (m *MemoryStorage) Load() (PersistentState, error) {
 	}
 	var st PersistentState
 	if err := json.Unmarshal(m.data, &st); err != nil {
+		return PersistentState{}, err
+	}
+	if err := validateState(st); err != nil {
 		return PersistentState{}, err
 	}
 	return st, nil
@@ -100,6 +120,9 @@ func (f *FileStorage) Load() (PersistentState, error) {
 	}
 	var st PersistentState
 	if err := json.Unmarshal(raw, &st); err != nil {
+		return PersistentState{}, err
+	}
+	if err := validateState(st); err != nil {
 		return PersistentState{}, err
 	}
 	return st, nil
