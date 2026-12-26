@@ -1,5 +1,8 @@
 # go-raft
 
+[![CI](https://github.com/tinkerverse-dev/go-raft/actions/workflows/ci.yml/badge.svg)](https://github.com/tinkerverse-dev/go-raft/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 A Raft distributed consensus engine written in pure Go (zero external dependencies) with goroutine-driven leader elections, quorum log replication, Ongaro section 3.5.3 fast conflict backtracking, atomic durable state persistence, and log compaction via `InstallSnapshot`.
 
 ## Architecture
